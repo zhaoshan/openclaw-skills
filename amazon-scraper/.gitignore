@@ -1,0 +1,26 @@
+# 会话数据 - 包含浏览器 Cookie 和登录状态
+sessions/
+*.json
+!config.json
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+*.egg-info/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+
+# 输出
+output/
+*.pdf
+*.csv

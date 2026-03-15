@@ -1,0 +1,35 @@
+# Auto-Edu-Video 配置文件
+
+# LLM 配置
+llm:
+  provider: "google"
+  model: "google/gemini-2.5-pro-preview-06-05"
+  temperature: 0.7
+
+# TTS 配置
+tts:
+  engine: "edge-tts"
+  voice: "zh-CN-YunxiNeural"
+  rate: "+0%"
+  volume: "+0%"
+
+# 幻灯片配置
+slides:
+  width: 1920
+  height: 1080
+  theme: "default"
+  font_size: 24
+
+# 视频配置
+video:
+  fps: 30
+  codec: "libx264"
+  audio_codec: "aac"
+  audio_bitrate: "192k"
+  bgm_volume: "-20dB"
+
+# 输出配置
+output:
+  format: "mp4"
+  quality: "high"
+  keep_intermediates: false
