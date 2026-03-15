@@ -3,10 +3,11 @@
 YouTube 视频转图文教程自动化工具
 输出到用户根目录 ~/youtube-to-tutorial/
 
-优化版本：
+优化版本 v2：
 - 基于视频时长动态计算章节数，确保完整覆盖
 - 精确时间戳修正，避免批次间时间错乱
 - 优化 LLM Prompt，摘要 150-300 字，保留核心信息
+- 改进去重逻辑，避免过度合并
 - 增加调试日志，便于问题定位
 """
 
@@ -174,10 +175,9 @@ class YouTubeToTutorial:
         print(f"   视频时长：{video_duration}秒 ({video_duration/60:.1f}分钟)")
         print(f"   字幕数量：{len(subtitles)}条")
         
-        # 基于视频时长动态计算章节数
-        # 原则：每 2-3 分钟一个章节，确保摘要质量
+        # 基于视频时长动态计算章节数 - 每 2-3 分钟一章
         if video_duration > 0:
-            calculated_chapters = max(5, min(int(video_duration / 150), max_chapters))
+            calculated_chapters = max(5, min(int(video_duration / 180), max_chapters))
             print(f"   动态计算章节数：{calculated_chapters} (基于视频时长)")
         else:
             calculated_chapters = max_chapters
@@ -197,10 +197,12 @@ class YouTubeToTutorial:
         
         print(f"   合并后组数：{len(chunks)}组")
         
-        # 基于组数分批处理，每批 80 组（保证 LLM 上下文不超限）
-        batch_size = 80
+        # 基于组数分批处理，每批 60 组（保证 LLM 上下文不超限）
+        batch_size = 60
         total_batches = max(1, (len(chunks) + batch_size - 1) // batch_size)
-        chapters_per_batch = max(3, calculated_chapters // total_batches)
+        
+        # 每批章节数 = 总章节数 / 批次数，但至少 5 章
+        chapters_per_batch = max(5, calculated_chapters // total_batches)
         
         print(f"   分批处理：{total_batches}批，每批约{chapters_per_batch}章")
         
@@ -214,6 +216,7 @@ class YouTubeToTutorial:
             batch_start_time = batch_chunks[0]['start_time']
             batch_end_time = batch_chunks[-1]['end_time']
             batch_start_seconds = batch_chunks[0]['start_seconds']
+            batch_end_seconds = batch_chunks[-1]['end_seconds']
             
             subtitle_text = '\n'.join([
                 f"[{c['start_time']}] {c['text']}" for c in batch_chunks
@@ -230,6 +233,7 @@ class YouTubeToTutorial:
    - 代码/命令要简要说明作用
 3. **避免空洞**：不要写"本章节介绍了..."这种套话，直接呈现内容
 4. **时间戳准确**：根据字幕内容判断章节的准确开始和结束时间
+5. **章节连贯**：确保章节之间时间连续，不要遗漏中间内容
 
 字幕内容：
 {subtitle_text}
@@ -248,7 +252,7 @@ class YouTubeToTutorial:
             data = {
                 "model": "qwen3.5-plus",
                 "messages": [
-                    {"role": "system", "content": "只输出 JSON 数组。摘要 150-300 字，保留核心信息。"},
+                    {"role": "system", "content": "只输出 JSON 数组。摘要 150-300 字，保留核心信息。章节时间要连续。"},
                     {"role": "user", "content": prompt}
                 ],
                 "temperature": 0.7,
@@ -277,9 +281,13 @@ class YouTubeToTutorial:
                 # 验证并修正时间戳
                 for ch in batch_chapters:
                     ch_seconds = self.time_to_seconds(ch['start_time'])
-                    if ch_seconds < batch_start_seconds - 60:
+                    # 如果时间戳远小于批次起始时间，修正
+                    if ch_seconds < batch_start_seconds - 120:
                         print(f"   ⚠️ 修正时间戳：{ch['chapter_title']} {ch['start_time']} -> {batch_start_time}")
                         ch['start_time'] = batch_start_time
+                    # 如果时间戳大于批次结束时间，修正
+                    if ch_seconds > batch_end_seconds + 60:
+                        ch['end_time'] = batch_end_time
                 
                 all_chapters.extend(batch_chapters)
                 print(f"   ✅ 批次 {batch_idx + 1}/{total_batches}: {len(batch_chapters)} 个章节")
@@ -291,18 +299,43 @@ class YouTubeToTutorial:
                 print(f"   → 使用默认分段：{len(fallback_chapters)} 个章节")
         
         if all_chapters:
+            # 按开始时间排序
             all_chapters.sort(key=lambda x: self.time_to_seconds(x['start_time']))
             
+            # 优化去重逻辑：只合并高度重叠的章节（重叠>80%）
             unique_chapters = []
             for ch in all_chapters:
                 if not unique_chapters:
                     unique_chapters.append(ch)
+                    continue
+                
+                last_ch = unique_chapters[-1]
+                ch_start = self.time_to_seconds(ch['start_time'])
+                ch_end = self.time_to_seconds(ch['end_time']) if 'end_time' in ch else ch_start + 60
+                last_start = self.time_to_seconds(last_ch['start_time'])
+                last_end = self.time_to_seconds(last_ch['end_time']) if 'end_time' in last_ch else last_start + 60
+                
+                # 计算重叠度
+                overlap_start = max(ch_start, last_start)
+                overlap_end = min(ch_end, last_end)
+                overlap = max(0, overlap_end - overlap_start)
+                
+                # 只有重叠度>80% 才跳过（之前是任何重叠都跳过）
+                ch_duration = max(60, ch_end - ch_start)
+                if overlap / ch_duration < 0.8:
+                    unique_chapters.append(ch)
                 else:
-                    last_ch = unique_chapters[-1]
-                    if self.time_to_seconds(ch['start_time']) > self.time_to_seconds(last_ch['end_time']):
-                        unique_chapters.append(ch)
+                    print(f"   ⚠️ 跳过重复章节：{ch['chapter_title']} (重叠{overlap:.0f}秒)")
             
             print(f"✅ 分析完成：共 {len(unique_chapters)} 个章节（去重后）")
+            
+            # 检查覆盖度
+            if unique_chapters:
+                first_start = self.time_to_seconds(unique_chapters[0]['start_time'])
+                last_end = self.time_to_seconds(unique_chapters[-1]['end_time']) if 'end_time' in unique_chapters[-1] else first_start
+                coverage = (last_end - first_start) / max(1, video_duration) * 100
+                print(f"   覆盖度：{first_start:.0f}秒 - {last_end:.0f}秒 ({coverage:.1f}% of {video_duration}秒)")
+            
             return unique_chapters
         else:
             print("⚠️ 使用默认分段")
