@@ -1,7 +1,16 @@
 #!/usr/bin/env python3
-"""Amazon 商品数据爬取工具 v9 - 修复 storage_state 加载逻辑"""
+"""
+Amazon 商品数据爬取工具 v10 - 按星级比例智能分配爬取数量
 
-import json, random, asyncio, re, time
+优化内容：
+1. 从 sessions 目录读取对应站点的 session storage state
+2. 使用 playwright + chromium 爬取
+3. 按星级比例分配爬取数量（每星级最多 100 条）
+4. 用户可指定总评论数，默认 10 条
+5. 根据各星级评论数量比例计算实际爬取数
+"""
+
+import json, random, asyncio, re, time, math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Dict, List
@@ -12,8 +21,28 @@ from bs4 import BeautifulSoup
 class AmazonScraper:
     SITES_CONFIG = {
         'UK': {
-            'domain': 'www.amazon.co.uk', 'currency': 'GBP', 'language': 'en_GB',
-            'user_agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
+            'domain': 'www.amazon.co.uk', 
+            'currency': 'GBP', 
+            'language': 'en_GB',
+            'user_agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+        },
+        'US': {
+            'domain': 'www.amazon.com', 
+            'currency': 'USD', 
+            'language': 'en_US',
+            'user_agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+        },
+        'DE': {
+            'domain': 'www.amazon.de', 
+            'currency': 'EUR', 
+            'language': 'de_DE',
+            'user_agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+        },
+        'JP': {
+            'domain': 'www.amazon.co.jp', 
+            'currency': 'JPY', 
+            'language': 'ja_JP',
+            'user_agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
         }
     }
     
@@ -22,6 +51,7 @@ class AmazonScraper:
         self.site = site
         self.config = self.SITES_CONFIG.get(site, self.SITES_CONFIG['UK'])
         self.data_dir = Path.home() / 'amazon-scraper' / self.site
+        # sessions 目录：~/.openclaw/skills/amazon-scraper/sessions/{site}/
         self.sessions_dir = Path.home() / '.openclaw' / 'skills' / 'amazon-scraper' / 'sessions' / site
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.sessions_dir.mkdir(parents=True, exist_ok=True)
@@ -29,54 +59,58 @@ class AmazonScraper:
         self.page: Optional[Page] = None
     
     async def init_browser(self):
+        """初始化浏览器，从 sessions 目录加载 storage_state"""
         print("\n=== 初始化浏览器 ===")
         playwright = await async_playwright().start()
         storage_file = self.sessions_dir / 'storage_state.json'
-        user_data_dir = self.sessions_dir / 'user-data'
         
+        print(f"📂 会话目录：{self.sessions_dir}")
         print(f"📂 会话文件：{storage_file}")
-        print(f"📂 用户数据目录：{user_data_dir}")
         print(f"📂 会话文件存在：{storage_file.exists()}")
-        print(f"📂 用户数据目录存在：{user_data_dir.exists()}")
         
         if not storage_file.exists():
             print(f"❌ 会话文件不存在：{storage_file}")
+            print(f"   请先保存登录会话到：{storage_file}")
             return False
         
         # 验证会话文件
-        with open(storage_file, 'r', encoding='utf-8') as f:
-            storage_data = json.load(f)
+        try:
+            with open(storage_file, 'r', encoding='utf-8') as f:
+                storage_data = json.load(f)
+            
+            cookies = storage_data.get('cookies', [])
+            origins = storage_data.get('origins', [])
+            print(f"✅ 会话包含 {len(cookies)} 个 cookies, {len(origins)} 个 origins")
+            
+            # 检查亚马逊相关的 cookies
+            amazon_cookies = [c for c in cookies if 'amazon' in c.get('domain', '')]
+            print(f"✅ 亚马逊相关 cookies: {len(amazon_cookies)} 个")
+            for c in amazon_cookies[:3]:
+                print(f"   - {c.get('name')}: {c.get('value')[:50]}... @ {c.get('domain')}")
+        except Exception as e:
+            print(f"❌ 会话文件读取失败：{e}")
+            return False
         
-        cookies = storage_data.get('cookies', [])
-        origins = storage_data.get('origins', [])
-        print(f"✅ 会话包含 {len(cookies)} 个 cookies, {len(origins)} 个 origins")
-        
-        # 检查亚马逊相关的 cookies
-        amazon_cookies = [c for c in cookies if 'amazon' in c.get('domain', '')]
-        print(f"✅ 亚马逊相关 cookies: {len(amazon_cookies)} 个")
-        for c in amazon_cookies[:5]:
-            print(f"   - {c.get('name')}: {c.get('value')[:50]}... @ {c.get('domain')}")
-        
-        # 关键修复：使用 storage_state 启动浏览器
+        # 启动浏览器并加载 storage_state
         print(f"\n🚀 启动 Chromium (使用 storage_state)...")
         
-        # 方案 1：直接使用 storage_state（推荐）
         browser = await playwright.chromium.launch(
             headless=False,
             args=[
                 '--disable-blink-features=AutomationControlled',
                 '--disable-dev-shm-usage',
-                '--no-sandbox'
+                '--no-sandbox',
+                '--disable-web-security'
             ]
         )
         
         # 从 storage_state 创建 context
         self.context = await browser.new_context(
-            storage_state=storage_file,  # ← 关键：加载保存的会话
+            storage_state=storage_file,
             user_agent=self.config['user_agent'],
             viewport={'width': 1920, 'height': 1080},
             locale=self.config['language'],
-            timezone_id='Europe/London',
+            timezone_id='Europe/London' if self.site == 'UK' else 'Asia/Tokyo' if self.site == 'JP' else 'Europe/Berlin' if self.site == 'DE' else 'America/New_York',
             bypass_csp=True,
             java_script_enabled=True
         )
@@ -90,14 +124,14 @@ class AmazonScraper:
         # 访问亚马逊首页验证登录状态
         print(f"\n🌐 访问亚马逊首页...")
         await self.page.goto(f"https://{self.config['domain']}", wait_until='domcontentloaded', timeout=60000)
-        await asyncio.sleep(5)  # 等待页面完全加载
+        await asyncio.sleep(5)
         
         # 截图验证
         screenshot_path = self.data_dir / 'homepage.png'
         await self.page.screenshot(path=str(screenshot_path))
         print(f"📸 首页截图已保存：{screenshot_path}")
         
-        # 检查多种登录状态指标
+        # 检查登录状态
         checks = await self.page.evaluate('''() => {
             const cookies = document.cookie;
             const navAccount = document.querySelector('#nav-link-accountList');
@@ -119,18 +153,15 @@ class AmazonScraper:
         print(f"   导航账户链接：{'✅' if checks['hasNavAccount'] else '❌'}")
         print(f"   登录链接：{'✅' if checks['hasSignInLink'] else '❌'}")
         print(f"   用户显示名：{'✅' if checks['hasUserDisplay'] else '❌'}")
-        print(f"   页面标题：{checks['pageTitle'][:50]}...")
-        print(f"   当前 URL: {checks['currentUrl'][:80]}...")
         
-        # 判断是否真正登录
         is_logged_in = checks['hasSessionCookie'] and (checks['hasNavAccount'] or not checks['hasSignInLink'])
-        print(f"\n{'✅ 已登录' if is_logged_in else '⚠️  可能未登录，但继续尝试'}")
+        print(f"\n{'✅ 已登录 - 可以开始爬取' if is_logged_in else '⚠️  可能未登录，但继续尝试'}")
         
         return True
     
     async def random_delay(self, min_s: float = 2.0, max_s: float = 4.0):
+        """随机延迟，模拟人类行为"""
         delay = random.uniform(min_s, max_s)
-        print(f"⏳ 等待 {delay:.1f} 秒...")
         await asyncio.sleep(delay)
     
     def get_product_url(self, asin: str) -> str:
@@ -144,10 +175,10 @@ class AmazonScraper:
         return base + "?" + "&".join(params) if params else base
     
     async def scrape_product(self, asin: str) -> Dict:
+        """爬取商品详情"""
         url = self.get_product_url(asin)
         print(f"\n📦 访问商品页面：{url}")
         
-        # 在当前页面直接导航（保持登录状态）
         await self.page.goto(url, wait_until='domcontentloaded', timeout=60000)
         await self.random_delay(3, 5)
         
@@ -185,8 +216,19 @@ class AmazonScraper:
         price = {'value': 0, 'currency': self.config['currency'], 'original': None}
         elem = soup.select_one('.a-price .a-offscreen')
         if elem:
-            match = re.search(r'£([\d,]+\.\d+)', elem.get_text())
-            if match: price['value'] = float(match.group(1).replace(',', ''))
+            text = elem.get_text()
+            if self.site == 'UK':
+                match = re.search(r'£([\d,]+\.\d+)', text)
+            elif self.site == 'US':
+                match = re.search(r'\$([\d,]+\.\d+)', text)
+            elif self.site == 'DE':
+                match = re.search(r'€([\d,]+[,\.\d]+)', text)
+            elif self.site == 'JP':
+                match = re.search(r'¥([\d,]+)', text)
+            else:
+                match = re.search(r'([\d,]+[,\.\d]+)', text)
+            if match: 
+                price['value'] = float(match.group(1).replace(',', ''))
         return price
     
     def _extract_rating(self, soup: BeautifulSoup) -> Dict:
@@ -225,68 +267,95 @@ class AmazonScraper:
     def _extract_features(self, soup: BeautifulSoup) -> List[str]:
         return [li.get_text(strip=True) for li in soup.select('#feature-bullets ul li') if li.get_text(strip=True)]
     
-    async def scrape_reviews(self, asin: str, max_reviews: int = 100) -> Dict:
-        print("\n=== 爬取评论 ===")
-        reviews_url = self.get_reviews_url(asin)
-        print(f"📝 访问评论页面：{reviews_url}")
+    def calculate_star_allocation(self, rating_distribution: Dict, total_reviews: int) -> Dict[str, int]:
+        """
+        根据星级分布比例计算各星级爬取数量
         
-        # 在当前页面直接导航
-        await self.page.goto(reviews_url, wait_until='domcontentloaded', timeout=60000)
-        await self.random_delay(5, 8)  # 评论页面需要更长时间加载
+        规则：
+        1. 每星级最多 100 条
+        2. 按各星级实际占比分配
+        3. 用户指定总数少于可爬取数时，按比例分配
+        """
+        print(f"\n=== 计算星级分配 ===")
+        print(f"   评论分布：{rating_distribution}")
+        print(f"   目标总数：{total_reviews}")
         
-        # 截图验证
-        screenshot_path = self.data_dir / f'{asin}_reviews.png'
-        await self.page.screenshot(path=str(screenshot_path))
-        print(f"📸 评论页面截图：{screenshot_path}")
-        
-        # 检查页面 URL 是否正确
-        current_url = self.page.url
-        print(f"🔗 当前 URL: {current_url[:100]}...")
-        
-        # 检查登录状态
-        login_check = await self.page.evaluate('''() => {
-            return {
-                hasSession: document.cookie.includes('session-id'),
-                url: window.location.href,
-                title: document.title
-            };
-        }''')
-        print(f"🔐 评论页面登录状态：{'✅' if login_check['hasSession'] else '❌'}")
-        
-        # 获取评论分布
-        soup = BeautifulSoup(await self.page.content(), 'html.parser')
-        dist = {}
-        for row in soup.select('.a-histogram-row'):
-            label = row.select_one('.a-label')
-            count = row.select_one('.a-size-base')
-            if label and count:
-                match = re.search(r'([\d,]+)', count.get_text())
+        # 标准化星级键名
+        star_counts = {}
+        for key, count in rating_distribution.items():
+            if 'star' in key.lower() or key in ['all_stars']:
+                # 提取星级数字
+                match = re.search(r'(\d+)', key)
                 if match:
-                    dist[label.get_text(strip=True).lower().replace(' ', '_')] = int(match.group(1).replace(',', ''))
+                    star_num = match.group(1)
+                    star_counts[star_num] = count
         
-        print(f"评论分布：{dist}")
-        if not dist: dist = {'all_stars': 100}
+        print(f"   标准化分布：{star_counts}")
         
-        # 爬取评论
-        all_reviews = []
-        target = min(max_reviews, sum(dist.values()) if dist else max_reviews)
-        print(f"目标爬取：{target}条评论")
+        if not star_counts:
+            # 没有分布数据，平均分配
+            print(f"   ⚠️  无分布数据，平均分配")
+            per_star = min(100, math.ceil(total_reviews / 5))
+            return {str(i): per_star for i in range(5, 0, -1)}
         
+        total_available = sum(star_counts.values())
+        allocation = {}
+        
+        # 计算各星级占比
+        for star_num, count in star_counts.items():
+            proportion = count / total_available if total_available > 0 else 0.2
+            # 按占比分配，上限 100
+            allocated = min(100, math.ceil(total_reviews * proportion))
+            # 确保不超过实际可爬取数
+            allocated = min(allocated, count)
+            allocation[star_num] = allocated
+            print(f"   {star_num}星级：占比{proportion:.1%}, 分配{allocated}条 (实际可爬{count}条)")
+        
+        # 调整总数，确保不超过用户指定数
+        current_total = sum(allocation.values())
+        if current_total > total_reviews:
+            # 按比例缩减
+            scale = total_reviews / current_total
+            for star_num in allocation:
+                allocation[star_num] = max(1, math.floor(allocation[star_num] * scale))
+        
+        # 确保至少每个星级有 1 条（如果有数据）
+        for star_num in allocation:
+            if star_counts.get(star_num, 0) > 0:
+                allocation[star_num] = max(1, allocation[star_num])
+        
+        print(f"   最终分配：{allocation}")
+        print(f"   实际总数：{sum(allocation.values())}")
+        
+        return allocation
+    
+    async def scrape_reviews_by_star(self, asin: str, star_num: str, max_count: int) -> List[Dict]:
+        """爬取特定星级的评论"""
+        print(f"\n  ⭐ 爬取{star_num}星级评论 (目标：{max_count}条)")
+        
+        reviews = []
         page_num = 1
-        while len(all_reviews) < target and page_num <= 15:
-            url = self.get_reviews_url(asin, None, page_num)
-            print(f"\n📄 爬取第{page_num}页：{url[:80]}...")
+        max_pages = 10  # 最多爬 10 页
+        
+        while len(reviews) < max_count and page_num <= max_pages:
+            url = self.get_reviews_url(asin, star_filter=f"five_star" if star_num == "5" else 
+                                            f"four_star" if star_num == "4" else
+                                            f"three_star" if star_num == "3" else
+                                            f"two_star" if star_num == "2" else
+                                            f"one_star" if star_num == "1" else None,
+                                      page=page_num)
+            
+            print(f"     第{page_num}页：{url[:80]}...")
             
             await self.page.goto(url, wait_until='domcontentloaded', timeout=60000)
             await self.random_delay(3, 5)
             await self.page.evaluate('window.scrollBy(0, document.body.scrollHeight)')
-            await asyncio.sleep(3)
+            await asyncio.sleep(2)
             
-            # 使用 JavaScript 提取评论
+            # 提取评论
             reviews_data = await self.page.evaluate('''() => {
                 const reviews = [];
                 const elems = document.querySelectorAll('[data-hook="review"], .review');
-                console.log(`找到 ${elems.length} 个评论元素`);
                 elems.forEach(elem => {
                     const titleElem = elem.querySelector('[data-hook="review-title"] span, .review-title');
                     const contentElem = elem.querySelector('[data-hook="review-body"] span, .review-text');
@@ -308,33 +377,90 @@ class AmazonScraper:
                 return reviews;
             }''')
             
-            print(f"  ✅ 找到 {len(reviews_data)} 条评论")
-            
             if not reviews_data:
-                print(f"  ⚠️  未找到评论，保存 HTML 调试")
-                html_path = self.data_dir / f'reviews_page{page_num}.html'
-                with open(html_path, 'w', encoding='utf-8') as f:
-                    f.write(await self.page.content())
-                print(f"  📄 HTML: {html_path}")
+                print(f"     ⚠️  无更多评论")
                 break
             
             for r in reviews_data:
-                if len(all_reviews) >= target: break
-                all_reviews.append(r)
-                print(f"    ✅ {r['title'][:50]}... ({r['rating']}星)")
+                if len(reviews) >= max_count:
+                    break
+                reviews.append(r)
             
+            print(f"     ✅ 本批找到 {len(reviews_data)} 条，累计 {len(reviews)}/{max_count}")
             page_num += 1
         
-        return {'total_reviews': sum(dist.values()), 'rating_distribution': dist, 'reviews': all_reviews}
+        return reviews
+    
+    async def scrape_reviews(self, asin: str, total_reviews: int = 10) -> Dict:
+        """
+        爬取评论 - 按星级比例分配
+        
+        参数：
+        - total_reviews: 用户指定的总评论数，默认 10 条
+        """
+        print("\n=== 爬取评论 ===")
+        print(f"   目标总数：{total_reviews}条")
+        
+        # 先访问全部评论页面获取分布
+        reviews_url = self.get_reviews_url(asin)
+        print(f"📝 访问评论页面：{reviews_url}")
+        
+        await self.page.goto(reviews_url, wait_until='domcontentloaded', timeout=60000)
+        await self.random_delay(5, 8)
+        
+        # 截图
+        screenshot_path = self.data_dir / f'{asin}_reviews.png'
+        await self.page.screenshot(path=str(screenshot_path))
+        print(f"📸 评论页面截图：{screenshot_path}")
+        
+        # 获取评论分布
+        soup = BeautifulSoup(await self.page.content(), 'html.parser')
+        dist = {}
+        for row in soup.select('.a-histogram-row'):
+            label = row.select_one('.a-label')
+            count = row.select_one('.a-size-base')
+            if label and count:
+                match = re.search(r'([\d,]+)', count.get_text())
+                if match:
+                    dist[label.get_text(strip=True).lower().replace(' ', '_')] = int(match.group(1).replace(',', ''))
+        
+        print(f"   评论分布：{dist}")
+        if not dist:
+            dist = {'all_stars': 100}
+        
+        # 计算各星级分配数量
+        allocation = self.calculate_star_allocation(dist, total_reviews)
+        
+        # 按分配爬取各星级评论
+        all_reviews = []
+        for star_num, max_count in allocation.items():
+            if max_count <= 0:
+                continue
+            star_reviews = await self.scrape_reviews_by_star(asin, star_num, max_count)
+            all_reviews.extend(star_reviews)
+            await self.random_delay(2, 3)  # 星级间切换延迟
+        
+        print(f"\n✅ 评论爬取完成：共{len(all_reviews)}条")
+        
+        return {
+            'total_reviews': sum(dist.values()),
+            'rating_distribution': dist,
+            'allocation': allocation,
+            'crawled_count': len(all_reviews),
+            'reviews': all_reviews
+        }
     
     async def close(self):
         print("\n🔒 关闭浏览器...")
-        if self.context: await self.context.close()
+        if self.context:
+            await self.context.close()
     
-    async def scrape(self, asin: str, max_reviews: int = 100) -> Dict:
+    async def scrape(self, asin: str, total_reviews: int = 10) -> Dict:
+        """主爬取流程"""
         result = {
             'crawl_info': {
-                'asin': asin, 'site': self.site,
+                'asin': asin,
+                'site': self.site,
                 'crawl_timestamp': datetime.now(timezone.utc).isoformat(),
                 'product_url': self.get_product_url(asin),
                 'reviews_url': self.get_reviews_url(asin),
@@ -351,29 +477,89 @@ class AmazonScraper:
             result['product'] = await self.scrape_product(asin)
             
             print(f"\n=== 爬取评论：{asin} ===")
-            result['reviews'] = await self.scrape_reviews(asin, max_reviews)
+            result['reviews'] = await self.scrape_reviews(asin, total_reviews)
             
+            # 保存数据
             output = self.data_dir / f'{asin}.json'
             with open(output, 'w', encoding='utf-8') as f:
                 json.dump(result, f, ensure_ascii=False, indent=2)
             print(f"\n✅ 数据已保存：{output}")
             
+            # 生成摘要报告
+            self._generate_report(result)
+            
             return result
         finally:
             await self.close()
+    
+    def _generate_report(self, result: Dict):
+        """生成爬取报告"""
+        report_path = self.data_dir / f'{result["crawl_info"]["asin"]}_report.md'
+        
+        product = result.get('product', {})
+        reviews = result.get('reviews', {})
+        
+        md = f"""# {product.get('title', 'Unknown')} - 爬取报告
+
+## 基本信息
+
+- **ASIN**: {result['crawl_info']['asin']}
+- **站点**: {result['crawl_info']['site']}
+- **爬取时间**: {result['crawl_info']['crawl_timestamp']}
+- **商品链接**: [{result['crawl_info']['product_url']}]({result['crawl_info']['product_url']})
+
+## 商品数据
+
+- **标题**: {product.get('title', '')}
+- **价格**: {product.get('price', {}).get('value', 0)} {product.get('price', {}).get('currency', '')}
+- **评分**: {product.get('rating', {}).get('average', 0)} / 5
+- **评论数**: {product.get('rating', {}).get('count', 0)}
+- **品牌**: {product.get('brand', '')}
+- **库存**: {product.get('availability', '')}
+
+## 评论数据
+
+- **总评论数**: {reviews.get('total_reviews', 0)}
+- **实际爬取**: {reviews.get('crawled_count', 0)}条
+- **星级分布**:
+"""
+        dist = reviews.get('rating_distribution', {})
+        for key, val in dist.items():
+            md += f"  - {key}: {val}\n"
+        
+        md += f"\n- **爬取分配**:\n"
+        alloc = reviews.get('allocation', {})
+        for star, count in alloc.items():
+            md += f"  - {star}星级：{count}条\n"
+        
+        md += f"""
+## 文件列表
+
+- 商品数据：`{result['crawl_info']['asin']}.json`
+- 商品截图：`{result['crawl_info']['asin']}_product.png`
+- 评论截图：`{result['crawl_info']['asin']}_reviews.png`
+"""
+        
+        with open(report_path, 'w', encoding='utf-8') as f:
+            f.write(md)
+        print(f"📄 报告已生成：{report_path}")
 
 
 async def main():
     import argparse
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--site', default='UK')
-    parser.add_argument('--asin', required=True)
-    parser.add_argument('--max-reviews', type=int, default=20)
+    parser = argparse.ArgumentParser(description='Amazon 商品数据爬取工具')
+    parser.add_argument('--site', default='UK', help='站点：UK, US, DE, JP')
+    parser.add_argument('--asin', required=True, help='商品 ASIN')
+    parser.add_argument('--reviews', type=int, default=10, help='爬取评论总数（默认 10 条）')
     args = parser.parse_args()
     
     scraper = AmazonScraper(str(Path.home() / '.openclaw' / 'workspace'), args.site)
-    result = await scraper.scrape(args.asin, args.max_reviews)
-    print(json.dumps(result, ensure_ascii=False, indent=2))
+    result = await scraper.scrape(args.asin, args.reviews)
+    print(f"\n{'='*60}")
+    print(f"爬取完成！")
+    print(f"  商品：{result['product']['title'][:50]}...")
+    print(f"  评论：{result['reviews']['crawled_count']}条")
+    print(f"  数据：{scraper.data_dir / args.asin}.json")
 
 
 if __name__ == '__main__':
