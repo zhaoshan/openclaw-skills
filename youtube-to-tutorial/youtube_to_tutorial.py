@@ -3,9 +3,11 @@
 YouTube 视频转图文教程自动化工具
 输出到用户根目录 ~/youtube-to-tutorial/
 
-优化：
-- 检查已有视频/字幕文件，避免重复下载
-- 章节总结保留更多重要信息
+优化版本：
+- 基于视频时长动态计算章节数，确保完整覆盖
+- 精确时间戳修正，避免批次间时间错乱
+- 优化 LLM Prompt，摘要 150-300 字，保留核心信息
+- 增加调试日志，便于问题定位
 """
 
 import argparse
@@ -14,34 +16,40 @@ import os
 import re
 import subprocess
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from dotenv import load_dotenv
 
-# 加载 .env 文件
-load_dotenv()
+# 加载 .env 文件 - 优先当前目录，其次上级目录
+env_paths = [
+    Path(__file__).parent / '.env',
+    Path(__file__).parent.parent / '.env',
+    Path.home() / '.openclaw' / '.env',
+]
+for env_path in env_paths:
+    if env_path.exists():
+        load_dotenv(env_path)
+        print(f"📄 加载环境变量：{env_path}")
+        break
 
 class YouTubeToTutorial:
     def __init__(self, output_dir=None):
-        # 使用用户根目录作为输出目录
         self.base_output_dir = Path.home() / 'youtube-to-tutorial'
         self.base_output_dir.mkdir(parents=True, exist_ok=True)
-        self.output_dir = None  # 每个视频独立文件夹
+        self.output_dir = None
         self.work_dir = None
         self.api_key = os.environ.get('DASHSCOPE_API_KEY')
         if not self.api_key:
-            raise ValueError("DASHSCOPE_API_KEY 环境变量未设置，请在 .env 文件中配置")
+            raise ValueError("DASHSCOPE_API_KEY 环境变量未设置")
         
     def create_video_dir(self, video_id, video_title):
         """为每个视频创建独立文件夹"""
-        # 清理标题中的非法字符
         safe_title = re.sub(r'[<>:"/\\|?*]', '', video_title)
-        safe_title = safe_title[:50]  # 限制长度
-        # 文件夹名：标题摘要 - 视频 ID
+        safe_title = safe_title[:50]
         dir_name = f"{safe_title}-{video_id}"
         self.output_dir = self.base_output_dir / dir_name
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.work_dir = self.output_dir  # 直接在输出目录工作，便于复用文件
+        self.work_dir = self.output_dir
         print(f"📁 输出目录：{self.output_dir}")
         
     def check_existing_files(self):
@@ -49,7 +57,6 @@ class YouTubeToTutorial:
         video_path = self.output_dir / "video.mp4"
         subtitle_path = None
         
-        # 查找字幕文件（支持多种命名格式，如 subtitle.vtt, subtitle.zh-Hans.vtt 等）
         import glob
         for pattern in ['subtitle*.vtt', 'subtitle*.srt']:
             matches = glob.glob(str(self.output_dir / pattern))
@@ -72,19 +79,19 @@ class YouTubeToTutorial:
             return None, None
         
     def get_video_info(self, url):
-        """获取视频信息（标题、ID）"""
+        """获取视频信息（标题、ID、时长）"""
         video_id = url.split('v=')[-1].split('&')[0] if 'v=' in url else url.split('/')[-1]
         
-        # 使用 yt-dlp 获取视频信息
         cmd = ['yt-dlp', '--dump-json', url]
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         
         try:
             info = json.loads(result.stdout)
             title = info.get('title', 'Unknown Video')
-            return video_id, title
+            duration = info.get('duration', 0)  # 秒
+            return video_id, title, duration
         except:
-            return video_id, "Unknown Video"
+            return video_id, "Unknown Video", 0
         
     def download_video(self, url):
         """Step 1: 下载视频"""
@@ -102,7 +109,7 @@ class YouTubeToTutorial:
             print(f"❌ 下载失败")
             return None
     
-    def download_subtitle(self, url, lang="zh-Hans-zh-Hans"):
+    def download_subtitle(self, url, lang="zh-Hans"):
         """Step 1: 下载字幕"""
         print("\n📝 Step 1: 下载字幕")
         
@@ -114,7 +121,6 @@ class YouTubeToTutorial:
         
         result = subprocess.run(cmd, capture_output=True, text=True)
         
-        # 查找字幕文件（支持多种命名格式）
         import glob
         for pattern in ['subtitle*.vtt', 'subtitle*.srt']:
             matches = glob.glob(str(self.work_dir / pattern))
@@ -150,101 +156,215 @@ class YouTubeToTutorial:
         print(f"✅ 解析完成：{len(subtitles)} 条字幕")
         return subtitles
     
-    def analyze_with_llm(self, subtitles, max_chapters=10):
-        """LLM 分析字幕 - 优化版：保留更多重要信息"""
+    def time_to_seconds(self, time_str):
+        """时间字符串转秒数"""
+        parts = time_str.split(':')
+        return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    
+    def seconds_to_time(self, seconds):
+        """秒数转时间字符串"""
+        hours = int(seconds // 3600)
+        minutes = int((seconds % 3600) // 60)
+        secs = seconds % 60
+        return f"{hours:02d}:{minutes:02d}:{secs:05.2f}"
+    
+    def analyze_with_llm(self, subtitles, video_duration, max_chapters=15):
+        """LLM 分析字幕 - 基于视频时长动态分段 + 精确时间戳"""
         print("\n🤖 Step 2: LLM 分析字幕并分段")
+        print(f"   视频时长：{video_duration}秒 ({video_duration/60:.1f}分钟)")
+        print(f"   字幕数量：{len(subtitles)}条")
         
-        # 合并字幕，保留更多上下文
+        # 基于视频时长动态计算章节数
+        # 原则：每 2-3 分钟一个章节，确保摘要质量
+        if video_duration > 0:
+            calculated_chapters = max(5, min(int(video_duration / 150), max_chapters))
+            print(f"   动态计算章节数：{calculated_chapters} (基于视频时长)")
+        else:
+            calculated_chapters = max_chapters
+        
+        # 合并字幕，每 5 条一组（保留更多上下文）
         chunks = []
-        for i in range(0, len(subtitles), 5):  # 每 5 条一组，保留更多细节
+        for i in range(0, len(subtitles), 5):
             chunk = subtitles[i:i+5]
-            text = ' '.join([s['text'] for s in chunk])
-            chunks.append(f"[{chunk[0]['start']}] {text}")
+            if chunk:
+                chunks.append({
+                    'start_time': chunk[0]['start'],
+                    'end_time': chunk[-1]['end'],
+                    'text': ' '.join([s['text'] for s in chunk]),
+                    'start_seconds': self.time_to_seconds(chunk[0]['start']),
+                    'end_seconds': self.time_to_seconds(chunk[-1]['end'])
+                })
         
-        # 增加上下文窗口，最多 80 组
-        full_text = '\n'.join(chunks[:80])
+        print(f"   合并后组数：{len(chunks)}组")
         
-        prompt = f"""分析以下视频字幕，将内容划分为 {max_chapters} 个章节。
+        # 基于组数分批处理，每批 80 组（保证 LLM 上下文不超限）
+        batch_size = 80
+        total_batches = max(1, (len(chunks) + batch_size - 1) // batch_size)
+        chapters_per_batch = max(3, calculated_chapters // total_batches)
+        
+        print(f"   分批处理：{total_batches}批，每批约{chapters_per_batch}章")
+        
+        all_chapters = []
+        
+        for batch_idx in range(total_batches):
+            start_idx = batch_idx * batch_size
+            end_idx = min((batch_idx + 1) * batch_size, len(chunks))
+            batch_chunks = chunks[start_idx:end_idx]
+            
+            batch_start_time = batch_chunks[0]['start_time']
+            batch_end_time = batch_chunks[-1]['end_time']
+            batch_start_seconds = batch_chunks[0]['start_seconds']
+            
+            subtitle_text = '\n'.join([
+                f"[{c['start_time']}] {c['text']}" for c in batch_chunks
+            ])
+            
+            prompt = f"""分析以下视频字幕片段（时间范围：{batch_start_time} - {batch_end_time}），将内容划分为 {chapters_per_batch} 个章节。
 
-**要求：**
-1. 每个章节的 summary 必须详细，包含：
-   - 核心概念/知识点（用粗体标注）
-   - 关键步骤或方法（用列表呈现）
-   - 重要结论或洞察
-   - 如有代码/命令，简要说明其作用
-2. 不要遗漏重要信息，宁可详细不要简略
-3. summary 使用 Markdown 格式，便于阅读
+**重要要求：**
+1. **摘要长度**：每个章节摘要 150-300 字之间，不要过短也不要过长
+2. **保留核心信息**：
+   - 核心概念、知识点用**粗体**标注
+   - 关键步骤用列表呈现（1. 2. 3.）
+   - 重要结论、洞察必须包含
+   - 代码/命令要简要说明作用
+3. **避免空洞**：不要写"本章节介绍了..."这种套话，直接呈现内容
+4. **时间戳准确**：根据字幕内容判断章节的准确开始和结束时间
 
 字幕内容：
-{full_text}
+{subtitle_text}
 
 输出 JSON 数组，每个章节包含：
-- chapter_title: 章节标题（简洁明了）
-- start_time: 开始时间 (HH:MM:SS)
-- end_time: 结束时间 (HH:MM:SS)
-- key_frame_time: 关键帧时间 (HH:MM:SS，选在章节中间位置)
-- summary: 详细总结（Markdown 格式，包含要点列表）
+- chapter_title: 章节标题（简洁，不超过 15 字）
+- start_time: 开始时间 (HH:MM:SS) - 根据字幕内容判断
+- end_time: 结束时间 (HH:MM:SS) - 根据字幕内容判断
+- key_frame_time: 关键帧时间 (HH:MM:SS) - 选择最能代表本章内容的时刻
+- summary: 章节摘要（150-300 字，保留核心知识点）
 
-只输出 JSON，不要其他文字。"""
+只输出 JSON 数组，不要其他文字。"""
 
-        url = "https://coding.dashscope.aliyuncs.com/v1/chat/completions"
+            url = "https://coding.dashscope.aliyuncs.com/v1/chat/completions"
+            
+            data = {
+                "model": "qwen3.5-plus",
+                "messages": [
+                    {"role": "system", "content": "只输出 JSON 数组。摘要 150-300 字，保留核心信息。"},
+                    {"role": "user", "content": prompt}
+                ],
+                "temperature": 0.7,
+                "max_tokens": 8192
+            }
+            
+            try:
+                req = urllib.request.Request(
+                    url,
+                    data=json.dumps(data).encode('utf-8'),
+                    headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {self.api_key}'},
+                    method='POST'
+                )
+                
+                with urllib.request.urlopen(req, timeout=300) as response:
+                    result = json.loads(response.read().decode('utf-8'))
+                
+                batch_content = result['choices'][0]['message']['content'].strip()
+                if batch_content.startswith('```json'):
+                    batch_content = batch_content[7:]
+                if batch_content.endswith('```'):
+                    batch_content = batch_content[:-3]
+                
+                batch_chapters = json.loads(batch_content.strip())
+                
+                # 验证并修正时间戳
+                for ch in batch_chapters:
+                    ch_seconds = self.time_to_seconds(ch['start_time'])
+                    if ch_seconds < batch_start_seconds - 60:
+                        print(f"   ⚠️ 修正时间戳：{ch['chapter_title']} {ch['start_time']} -> {batch_start_time}")
+                        ch['start_time'] = batch_start_time
+                
+                all_chapters.extend(batch_chapters)
+                print(f"   ✅ 批次 {batch_idx + 1}/{total_batches}: {len(batch_chapters)} 个章节")
+                
+            except Exception as e:
+                print(f"   ⚠️ 批次 {batch_idx + 1} LLM 失败：{e}")
+                fallback_chapters = self._default_chapters_for_batch(batch_chunks, chapters_per_batch)
+                all_chapters.extend(fallback_chapters)
+                print(f"   → 使用默认分段：{len(fallback_chapters)} 个章节")
         
-        data = {
-            "model": "qwen3.5-plus",
-            "messages": [
-                {"role": "system", "content": "只输出 JSON 数组。每个章节的 summary 要详细，保留重要信息。"},
-                {"role": "user", "content": prompt}
-            ],
-            "temperature": 0.7,
-            "max_tokens": 8192  # 增加 token 上限以支持更详细的总结
-        }
-        
-        try:
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(data).encode('utf-8'),
-                headers={'Content-Type': 'application/json', 'Authorization': f'Bearer {self.api_key}'},
-                method='POST'
-            )
+        if all_chapters:
+            all_chapters.sort(key=lambda x: self.time_to_seconds(x['start_time']))
             
-            with urllib.request.urlopen(req, timeout=180) as response:
-                result = json.loads(response.read().decode('utf-8'))
+            unique_chapters = []
+            for ch in all_chapters:
+                if not unique_chapters:
+                    unique_chapters.append(ch)
+                else:
+                    last_ch = unique_chapters[-1]
+                    if self.time_to_seconds(ch['start_time']) > self.time_to_seconds(last_ch['end_time']):
+                        unique_chapters.append(ch)
             
-            content = result['choices'][0]['message']['content'].strip()
-            if content.startswith('```json'):
-                content = content[7:]
-            if content.endswith('```'):
-                content = content[:-3]
-            
-            chapters = json.loads(content.strip())
-            print(f"✅ 分析完成：{len(chapters)} 个章节")
-            return chapters
-            
-        except Exception as e:
-            print(f"⚠️ LLM 失败：{e}")
+            print(f"✅ 分析完成：共 {len(unique_chapters)} 个章节（去重后）")
+            return unique_chapters
+        else:
+            print("⚠️ 使用默认分段")
             return self._default_chapters(subtitles)
     
-    def _default_chapters(self, subtitles):
-        """默认分段"""
-        total = len(subtitles)
-        chunk_size = total // 5
+    def _default_chapters_for_batch(self, chunks, num_chapters):
+        """为单批字幕生成默认分段"""
+        if not chunks:
+            return []
+        
+        total = len(chunks)
+        chunk_size = max(1, total // num_chapters)
         chapters = []
         
-        for i in range(5):
+        for i in range(num_chapters):
             start_idx = i * chunk_size
-            end_idx = min((i + 1) * chunk_size, total)
-            mid_idx = (start_idx + end_idx) // 2
+            end_idx = min((i + 1) * chunk_size, total) if i < num_chapters - 1 else total
             
-            # 提取该章节的字幕内容作为 summary
-            chapter_text = ' '.join([s['text'] for s in subtitles[start_idx:end_idx]])
-            if len(chapter_text) > 500:
-                chapter_text = chapter_text[:500] + "..."
+            if start_idx >= total:
+                break
+            
+            chunk_list = chunks[start_idx:end_idx]
+            chapter_text = ' '.join([c['text'] for c in chunk_list])
+            
+            if len(chapter_text) > 400:
+                chapter_text = chapter_text[:400] + "..."
             
             chapters.append({
                 "chapter_title": f"第{i+1}部分",
-                "start_time": subtitles[start_idx]['start'],
-                "end_time": subtitles[end_idx-1]['end'] if end_idx > start_idx else subtitles[-1]['end'],
-                "key_frame_time": subtitles[mid_idx]['start'],
+                "start_time": chunk_list[0]['start_time'],
+                "end_time": chunk_list[-1]['end_time'],
+                "key_frame_time": chunk_list[len(chunk_list)//2]['start_time'],
+                "summary": f"主要内容：\n\n- {chapter_text}"
+            })
+        
+        return chapters
+    
+    def _default_chapters(self, subtitles):
+        """默认分段（ fallback ）"""
+        total = len(subtitles)
+        num_chapters = min(10, max(5, total // 20))
+        chunk_size = max(1, total // num_chapters)
+        chapters = []
+        
+        for i in range(num_chapters):
+            start_idx = i * chunk_size
+            end_idx = min((i + 1) * chunk_size, total) if i < num_chapters - 1 else total
+            
+            if start_idx >= total:
+                break
+            
+            chunk = subtitles[start_idx:end_idx]
+            chapter_text = ' '.join([s['text'] for s in chunk])
+            
+            if len(chapter_text) > 400:
+                chapter_text = chapter_text[:400] + "..."
+            
+            chapters.append({
+                "chapter_title": f"第{i+1}部分",
+                "start_time": chunk[0]['start'],
+                "end_time": chunk[-1]['end'],
+                "key_frame_time": chunk[len(chunk)//2]['start'],
                 "summary": f"主要内容：\n\n- {chapter_text}"
             })
         
@@ -253,6 +373,10 @@ class YouTubeToTutorial:
     def capture_frames(self, video_path, chapters):
         """Step 3: 截取关键帧"""
         print("\n📸 Step 3: 截取关键帧")
+        
+        if not os.path.exists(video_path):
+            print("⚠️ 视频文件不存在，跳过截图")
+            return
         
         for i, chapter in enumerate(chapters, 1):
             time_str = chapter['key_frame_time']
@@ -301,30 +425,26 @@ class YouTubeToTutorial:
         print(f"✅ 教程生成完成：{output_file}")
         return str(output_file)
     
-    def process(self, url, max_chapters=10):
+    def process(self, url, max_chapters=15):
         """完整流程"""
         print("=" * 60)
         print("🎬 YouTube 视频转图文教程")
         print("=" * 60)
         
-        # 获取视频信息
         print("\n📺 获取视频信息...")
-        video_id, video_title = self.get_video_info(url)
+        video_id, video_title, video_duration = self.get_video_info(url)
         print(f"   视频 ID: {video_id}")
         print(f"   视频标题：{video_title[:50]}...")
+        print(f"   视频时长：{video_duration}秒 ({video_duration/60:.1f}分钟)")
         
-        # 创建视频目录
         self.create_video_dir(video_id, video_title)
         
-        # 检查是否有已有文件
         existing_video, existing_subtitle = self.check_existing_files()
         
         if existing_video and existing_subtitle:
-            # 使用已有文件
             video_path = existing_video
             subtitle_path = existing_subtitle
         else:
-            # 需要下载
             if existing_video:
                 video_path = existing_video
             else:
@@ -341,20 +461,16 @@ class YouTubeToTutorial:
                     print("⚠️ 未找到字幕，尝试继续...")
                     return False
         
-        # Step 2: 解析和分析
         subtitles = self.parse_subtitle(subtitle_path)
-        chapters = self.analyze_with_llm(subtitles, max_chapters)
+        chapters = self.analyze_with_llm(subtitles, video_duration, max_chapters)
         
-        # Step 3: 截图（仅在视频存在时）
         if os.path.exists(video_path):
             self.capture_frames(video_path, chapters)
         else:
             print("⚠️ 视频文件不存在，跳过截图")
         
-        # Step 4: 生成 Markdown
         tutorial_path = self.generate_markdown(chapters, video_title, url)
         
-        # Step 5: 完成
         print("\n" + "=" * 60)
         print("✅ 教程生成完成！")
         print(f"   位置：{self.output_dir}")
@@ -362,7 +478,6 @@ class YouTubeToTutorial:
         print(f"   章节：{len(chapters)} 个")
         print("=" * 60)
         
-        # 询问是否删除视频
         if os.path.exists(video_path):
             video_size = os.path.getsize(video_path) / 1024 / 1024
             print(f"\n💾 视频文件大小：{video_size:.1f} MB")
@@ -373,7 +488,7 @@ class YouTubeToTutorial:
 def main():
     parser = argparse.ArgumentParser(description='YouTube 视频转图文教程')
     parser.add_argument('--url', required=True, help='YouTube 视频链接')
-    parser.add_argument('--max-chapters', type=int, default=10, help='最大章节数')
+    parser.add_argument('--max-chapters', type=int, default=15, help='最大章节数（默认 15）')
     args = parser.parse_args()
     
     converter = YouTubeToTutorial()
